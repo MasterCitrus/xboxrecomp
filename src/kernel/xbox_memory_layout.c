@@ -15,6 +15,7 @@
 #if !defined(_WIN32) && !defined(_GNU_SOURCE)
 #define _GNU_SOURCE   /* glibc declares dladdr/Dl_info (RECOMP_WATCH) only under it */
 #endif
+#include "platform/host_time.h"
 #include "xbox_memory_layout.h"
 #include "kernel.h"
 #include "guest_vmem.h"
@@ -1296,6 +1297,21 @@ uint32_t xbox_Nv2aFenceWordVa(void)
 
 static void fence_mirrors_tick(void)
 {
+    /* With the executor on, the fence is answered honestly instead: the
+     * word is named as the semaphore target, and only the title's own
+     * BACK_END_WRITE_SEMAPHORE_RELEASE, executed in stream order, moves it.
+     *
+     * Mirroring "submitted" into "completed" told D3D the GPU had run
+     * everything before the walker had read it. D3D trusts that when it
+     * re-runs a prerecorded pushbuffer: it patches the pushbuffer on the CPU
+     * at once instead of deferring the fixups to the GPU's trap. Brute Force
+     * runs its terrain pushbuffer twice a frame (base pass, then layers); the
+     * second run's patches overwrote the first before it executed, and the
+     * terrain's base pass never drew. RECOMP_FENCE_MIRROR=1 restores the
+     * mirror. */
+    static int honest = -1;
+    if (honest < 0)
+        honest = getenv("RECOMP_PB_EXEC") && !getenv("RECOMP_FENCE_MIRROR");
     for (int i = 0; i < g_fence_mirror_count; i++) {
         uint32_t dev, get_ptr;
 
@@ -1310,6 +1326,17 @@ static void fence_mirrors_tick(void)
                                          + g_memory_offset);
         if (!fence_readable(get_ptr, 4))
             continue;
+        if (honest) {
+            extern void nv2a_pb_set_semaphore_target(uint32_t guest_va);
+            static uint32_t named;
+            if (named != get_ptr) {
+                named = get_ptr;
+                nv2a_pb_set_semaphore_target(get_ptr);
+                fprintf(stderr, "  NV2A fence: completed-fence word 0x%08X is"
+                        " written by the executor's semaphore releases\n", get_ptr);
+            }
+            continue;
+        }
         {
             volatile uint32_t *fence =
                 (volatile uint32_t *)((uintptr_t)get_ptr + g_memory_offset);
@@ -1555,26 +1582,23 @@ static DWORD WINAPI nv2a_ack_thread(LPVOID param)
                         if (put != last_put)
                             nv2a_pb_scan(put);
                     } else {
-                        /* The segment scan, the default: the bytes between
-                         * the previous PUT and this one. The pushbuffer is a
-                         * ring, so PUT coming back below where it was is a
-                         * wrap, not a rewind; the ring's bounds are learned
-                         * from the lowest and highest PUT seen. */
-                        static uint32_t put_lo, put_hi;
-                        if (!put_lo || put < put_lo) put_lo = put;
-                        if (put > put_hi) put_hi = put;
-                        if (last_put && put > last_put) {
-                            nv2a_pb_scan_segment(XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
-                                                 XBOX_CONTIG_BASE | (put      & 0x0FFFFFFFu));
-                        } else if (last_put && put < last_put) {
-                            if (put_hi > last_put)
-                                nv2a_pb_scan_segment(
-                                    XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu),
-                                    XBOX_CONTIG_BASE | (put_hi   & 0x0FFFFFFFu));
-                            if (put > put_lo)
-                                nv2a_pb_scan_segment(
-                                    XBOX_CONTIG_BASE | (put_lo & 0x0FFFFFFFu),
-                                    XBOX_CONTIG_BASE | (put    & 0x0FFFFFFFu));
+                        /* The segment scan, the default: what was submitted
+                         * between the previous PUT and this one. The walk
+                         * follows the ring's JUMPs itself, so PUT coming back
+                         * below where it was (a wrap) needs no guess at where
+                         * the ring ends (nv2a_pb_scan_to). */
+                        extern uint32_t nv2a_pb_scan_to(uint32_t, uint32_t);
+                        /* Where the last walk actually stopped, which is PUT
+                         * unless a JUMP back landed just past it. */
+                        static uint32_t walk_from;
+                        if (last_put && put != last_put) {
+                            uint32_t from = walk_from ? walk_from
+                                : (XBOX_CONTIG_BASE | (last_put & 0x0FFFFFFFu));
+                            uint32_t to = XBOX_CONTIG_BASE | (put & 0x0FFFFFFFu);
+                            extern void nv2a_pb_exec_add_walk_ns(uint64_t);
+                            uint64_t w0 = xbox_HostNowNs();
+                            walk_from = from == to ? to : nv2a_pb_scan_to(from, to);
+                            nv2a_pb_exec_add_walk_ns(xbox_HostNowNs() - w0);
                         }
                     }
                     /* Periodic, because what the title submits at init is not
@@ -4719,6 +4743,14 @@ static uint32_t heap_alloc_locked(uint32_t size, uint32_t alignment)
  * forward is asking about the block that contains it. Returns 0 for an address
  * this heap never handed out, which is what "not one of mine" has to look like.
  */
+/* Bytes of the guest heap handed out so far: the bump pointer, so a freed
+ * block stays counted until it is reused. Feeds MmQueryStatistics, whose
+ * AvailablePages titles use to size their own heaps. */
+uint32_t xbox_HeapUsedBytes(void)
+{
+    return g_heap_next ? g_heap_next - XBOX_HEAP_BASE : 0;
+}
+
 uint32_t xbox_HeapBlockSize(uint32_t xbox_va)
 {
     int i;

@@ -17,8 +17,8 @@ endif()
 if(WIN32)
     # gpu_present.c: the framebuffer window's D3D11 presenter.
     target_sources(xbox_video PRIVATE gpu_present.c)
-    # nv2a_d3d11.c: the NV2A render back end on D3D11 (RECOMP_GPU).
-    target_sources(xbox_video PRIVATE nv2a_d3d11.c)
+    # An NV2A render back end (kernel/nv2a_backend.h) is the game project's:
+    # Brute Force's D3D11 one lives in its src/gpu/.
     target_link_libraries(xbox_video PUBLIC mfplat mfreadwrite mfuuid mf ole32
                           d3d11 dxgi dxguid d3dcompiler)
 else()

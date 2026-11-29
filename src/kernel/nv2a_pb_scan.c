@@ -39,6 +39,14 @@ static int s_seen_count;
  * nothing. Unrecognised words are the tell. */
 static uint32_t s_tot_words, s_tot_unknown, s_tot_jumps, s_tot_segments;
 static uint32_t s_tot_calls;
+static uint32_t s_tot_traps, s_tot_call_jumpouts, s_tot_call_returns;
+/* Walker totals for RECOMP_FRAME_SUMMARY's per-frame deltas. */
+void nv2a_pb_scan_stats(uint32_t out[7])
+{
+    out[0] = s_tot_words; out[1] = s_tot_unknown; out[2] = s_tot_jumps;
+    out[3] = s_tot_calls; out[4] = s_tot_traps; out[5] = s_tot_call_jumpouts;
+    out[6] = s_tot_call_returns;
+}
 
 /* Executing is opt-in separately from surveying: a survey is read-only, while
  * the executor writes to guest memory. */
@@ -478,14 +486,170 @@ int nv2a_pb_dma_walk(void)
 static int s_in_call;
 int nv2a_pb_scan_in_call(void) { return s_in_call; }
 
+/* The contiguous window is 64 MB (0x80000000..0x84000000). A CALL or JUMP
+ * whose target lands past it (Brute Force's tutorial produced 0x8F4D4B54)
+ * used to be read anyway and crashed the game in this walker. Such a target
+ * is reported and skipped; the walk carries on after it. */
+#define PB_WIN_LO 0x80000000u
+#define PB_WIN_HI (0x80000000u + 64u * 1024u * 1024u)
+
+static int pb_target_ok(uint32_t va, uint32_t w, const char *what)
+{
+    static int reported;
+    if (va >= PB_WIN_LO && va + 4u <= PB_WIN_HI)
+        return 1;
+    if (reported < 8) {
+        reported++;
+        fprintf(stderr, "[PB] %s word %08X targets %08X, outside the 64 MB"
+                " window -- skipped\n", what, w, va);
+        if (reported <= 4) {               /* what led there */
+            unsigned k;
+            for (k = 0; k < PB_HIST && k < s_hist_n; k++) {
+                unsigned i = (s_hist_n - 1 - k) % PB_HIST;
+                fprintf(stderr, "[PB]   earlier word 0x%08X at 0x%08X%c",
+                        s_hist[i].w, s_hist[i].at, 10);
+            }
+        }
+    }
+    return 0;
+}
+
+/* The segment walk's method left unfinished at PUT (see s_pend_left for the
+ * DMA walk's): D3D streams large inline arrays across several kicks, so a
+ * header's parameters can run past PUT. Cutting the method off there and
+ * reading the rest as headers next time decoded vertex floats as commands --
+ * 0x3F800000 (1.0) as a JUMP -- and lost everything up to the next lucky
+ * resync. The next walk finishes the method first. Top level only: a CALL's
+ * subroutine and a prerecorded pushbuffer are complete when run. */
+/* Where the last top-level JUMP word was, for the frame trace. */
+static uint32_t s_last_jump_at;
+/* Where a called pushbuffer JUMPed out to (see the CALL case). */
+static uint32_t s_call_jump_to;
+/* Address of the CALL being walked: its return JUMP lands just past it. */
+static uint32_t s_call_site;
+/* Where the last top-level segment walk stopped reading. */
+static uint32_t s_walk_stop;
+static uint32_t s_seg_pend_left, s_seg_pend_i, s_seg_pend_method;
+static uint32_t s_seg_pend_subch;
+static int      s_seg_pend_noninc;
+
+/* XDK D3D's deferred RunPushBuffer, done where the GPU would trap.
+ *
+ * RunPushBuffer either applies a pushbuffer's fixups on the CPU at once, or,
+ * when the GPU may still be reading that pushbuffer, writes
+ *     NO_OPERATION  (block << 5) | 3 or 4      -- 4: JUMP in, 3: CALL in
+ *     JUMP/CALL     pushbuffer
+ * into the ring. The non-zero NOP traps to D3D's interrupt handler (Brute
+ * Force: dispatch 0x377F80, codes 3/4 -> 0x377F00), which copies the fixup
+ * records into the pushbuffer and patches the JUMP at its end back to the
+ * ring, before the GPU goes on to the JUMP in. Nothing delivers that trap
+ * here, so the walker does the same work in stream order:
+ *   block[0] fixup records {u32 size, u32 offset, size bytes} ending in
+ *            size 0xFFFFFFFF (or 0: none); block[1] pushbuffer base;
+ *   block[2] offset of the pushbuffer's final JUMP; block[3] return address.
+ * Without it Brute Force's terrain ran with its per-frame vertex constants
+ * and chunk patches missing. */
+static void pb_d3d_fixup_trap(uint32_t param)
+{
+    s_tot_traps++;
+    uint8_t *mem = (uint8_t *)xbox_GetMemoryOffset();
+    uint32_t block = 0x80000000u | (param >> 5);
+    uint32_t fix, base, end_off, ret;
+    int records = 0;
+    static int told;
+
+    if (block + 16u > PB_WIN_HI)
+        return;
+    fix     = *(uint32_t *)(mem + block);
+    base    = *(uint32_t *)(mem + block + 4);
+    end_off = *(uint32_t *)(mem + block + 8);
+    ret     = *(uint32_t *)(mem + block + 12);
+    if (base < PB_WIN_LO || base >= PB_WIN_HI)
+        return;
+    /* The records live wherever the title allocated the fixup object --
+     * ordinary heap (Brute Force: 0x01CDxxxx) as often as the contiguous
+     * window. */
+    #define FIX_OK(va, n) (((va) >= 0x00010000u && (va) + (n) <= 0x04000000u)                            || ((va) >= PB_WIN_LO && (va) + (n) <= PB_WIN_HI))
+    if (fix && FIX_OK(fix, 4u)) {
+        while (records < 65536) {
+            uint32_t size = *(uint32_t *)(mem + fix), off;
+            if (size == 0xFFFFFFFFu || !FIX_OK(fix, 8u))
+                break;
+            off = *(uint32_t *)(mem + fix + 4);
+            if (base + off + size > PB_WIN_HI || !FIX_OK(fix, 8u + size))
+                break;
+            memmove(mem + base + off, mem + fix + 8, size);
+            fix += 8u + size;
+            records++;
+        }
+    }
+    if (base + end_off + 4u <= PB_WIN_HI)
+        *(uint32_t *)(mem + base + end_off) = (ret & 0x0FFFFFFFu) + 1u;
+    {
+        extern int nv2a_pb_exec_ftrace_active(void);
+        if (nv2a_pb_exec_ftrace_active())
+            fprintf(stderr, "[FTRACE] -- fixup trap %08X: %d record(s) into %08X,"
+                    " return JUMP at %08X -> %08X --%c", param, records, base,
+                    base + end_off, ret, 10);
+    }
+    if (told < 4) {
+        told++;
+        fprintf(stderr, "[PB] D3D fixup trap %08X: %d record(s) into %08X,"
+                " return JUMP at +0x%X -> %08X%c", param, records, base,
+                end_off, ret, 10);
+    }
+}
+
+/* Parameters of the current method, from va until done or end_va. Returns
+ * how many were consumed. */
+static uint32_t pb_method_params(const uint8_t *mem, uint32_t *va,
+                                 uint32_t end_va, uint32_t subch,
+                                 uint32_t method, int noninc,
+                                 uint32_t first, uint32_t count)
+{
+    uint32_t i;
+    for (i = first; i < count && *va < end_va; i++) {
+        uint32_t m = noninc ? method : method + i * 4;
+        if (m == 0x0100) {                    /* NO_OPERATION: D3D traps */
+            uint32_t p = *(const uint32_t *)(mem + *va);
+            if ((p & 0x1Fu) == 3u || (p & 0x1Fu) == 4u)
+                pb_d3d_fixup_trap(p);
+        }
+        note(subch, m);
+        if (s_exec_enabled)
+            exec_word(subch, m, *(const uint32_t *)(mem + *va));
+        *va += 4;
+    }
+    return i - first;
+}
+
+/* jump_to, when not NULL, receives the target of the top-level JUMP that
+ * ended the walk (the ring's wrap), or stays 0 if none did. */
 static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
-                                uint32_t *jumps, uint32_t *unknown)
+                                uint32_t *jumps, uint32_t *unknown,
+                                uint32_t *jump_to)
 {
     const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
     uint32_t words = 0;
 
+    if (end_va > PB_WIN_HI)
+        end_va = PB_WIN_HI;
+    if (!in_call && s_seg_pend_left && va >= PB_WIN_LO) {
+        uint32_t n = pb_method_params(mem, &va, end_va, s_seg_pend_subch,
+                                      s_seg_pend_method, s_seg_pend_noninc,
+                                      s_seg_pend_i, s_seg_pend_i + s_seg_pend_left);
+        words += n;
+        s_seg_pend_i += n;
+        s_seg_pend_left -= n;
+    }
     while (va < end_va && words < 0x100000u) {
-        uint32_t w = *(const uint32_t *)(mem + va);
+        uint32_t w;
+        if (va < PB_WIN_LO)
+            break;
+        w = *(const uint32_t *)(mem + va);
+        s_hist[s_hist_n % PB_HIST].at = va;
+        s_hist[s_hist_n % PB_HIST].w = w;
+        s_hist_n++;
         va += 4;
         words++;
 
@@ -493,24 +657,79 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
             uint32_t target = (w & 3u) == 1u ? (w & 0xFFFFFFFCu)
                                              : (w & 0x1FFFFFFCu);
             (*jumps)++;
-            if (!in_call)
-                break;                        /* the ring: a jump ends it */
-            va = 0x80000000u | (target & 0x0FFFFFFFu);
-            end_va = va + 0x400000u;
-            continue;
+            if (!in_call) {                   /* the ring: a jump ends it */
+                s_last_jump_at = va - 4;
+                if (jump_to)
+                    *jump_to = 0x80000000u | (target & 0x0FFFFFFFu);
+                break;
+            }
+            /* Inside a called pushbuffer a JUMP is just a JUMP: the GPU
+             * follows it, as it does at the top level. One of them goes back
+             * to the ring: XDK's deferred RunPushBuffer CALLs the pushbuffer
+             * and patches its end with a JUMP to just past the inline data
+             * that follows the CALL. That one hands the walk back to the
+             * caller, which resumes there, still bounded by PUT.
+             *
+             * Treating every JUMP as that return lost the rest of the
+             * pushbuffer and the rest of the ring segment whenever a
+             * prerecorded pushbuffer skipped part of itself with a JUMP --
+             * Brute Force's terrain does, every frame -- so on frames where
+             * D3D took the CALL path, the terrain layers and everything
+             * drawn after them (characters, props) vanished: the objects
+             * that popped in and out on alternate frames. */
+            {
+                uint32_t to = 0x80000000u | (target & 0x0FFFFFFFu);
+                if (to > s_call_site && to <= s_call_site + 0x40u) {
+                    s_call_jump_to = to;
+                    s_tot_call_jumpouts++;
+                    break;
+                }
+                va = to;
+                if (!pb_target_ok(va, w, "JUMP in a call"))
+                    break;
+                end_va = va + 0x400000u;
+                if (end_va > PB_WIN_HI)
+                    end_va = PB_WIN_HI;
+                continue;
+            }
         }
         if ((w & 0xFFFF0003u) == 0x00020000u) {  /* RETURN */
-            if (in_call)
+            if (in_call) {
+                s_tot_call_returns++;
                 break;
+            }
             continue;
         }
         if ((w & 3u) == 2u) {                    /* CALL */
             if (!in_call) {
                 uint32_t sub = 0x80000000u | ((w & 0xFFFFFFFCu) & 0x0FFFFFFFu);
+                if (!pb_target_ok(sub, w, "CALL"))
+                    continue;
                 s_tot_calls++;
+                {
+                    extern int nv2a_pb_exec_ftrace_active(void);
+                    if (nv2a_pb_exec_ftrace_active())
+                        fprintf(stderr, "[FTRACE] -- pushbuffer CALL at %08X -> %08X --%c",
+                                va - 4, sub, 10);
+                }
                 s_in_call = 1;
-                words += pb_walk_segment(sub, sub + 0x400000u, 1, jumps, unknown);
+                s_call_jump_to = 0;
+                s_call_site = va - 4;
+                words += pb_walk_segment(sub, sub + 0x400000u, 1, jumps, unknown, NULL);
                 s_in_call = 0;
+                {
+                    extern int nv2a_pb_exec_ftrace_active(void);
+                    if (nv2a_pb_exec_ftrace_active())
+                        fprintf(stderr, "[FTRACE] -- called pushbuffer %s -> %08X"
+                                " (caller was at %08X, segment ends %08X) --%c",
+                                s_call_jump_to ? "JUMPed out" : "RETURNed",
+                                s_call_jump_to ? s_call_jump_to : va, va, end_va, 10);
+                }
+                if (s_call_jump_to && pb_target_ok(s_call_jump_to, w, "JUMP back")) {
+                    va = s_call_jump_to;
+                    if (va >= end_va)          /* landed at or past PUT */
+                        break;
+                }
             }
             continue;
         }
@@ -520,18 +739,22 @@ static uint32_t pb_walk_segment(uint32_t va, uint32_t end_va, int in_call,
             uint32_t method =  w & 0x1FFCu;
             int noninc = (w & 0xE0000000u) == 0x40000000u;
 
-            for (uint32_t i = 0; i < count && va < end_va; i++) {
-                uint32_t m = noninc ? method : method + i * 4;
-                note(subch, m);
-                if (s_exec_enabled)
-                    exec_word(subch, m, *(const uint32_t *)(mem + va));
-                va += 4;
-                words++;
+            uint32_t n = pb_method_params(mem, &va, end_va, subch, method,
+                                          noninc, 0, count);
+            words += n;
+            if (n < count && !in_call) {          /* PUT came first */
+                s_seg_pend_left = count - n;
+                s_seg_pend_i = n;
+                s_seg_pend_method = method;
+                s_seg_pend_subch = subch;
+                s_seg_pend_noninc = noninc;
             }
             continue;
         }
         (*unknown)++;
     }
+    if (!in_call)
+        s_walk_stop = va;
     return words;
 }
 
@@ -548,10 +771,106 @@ void nv2a_pb_scan_segment(uint32_t start_va, uint32_t end_va)
         extern void nv2a_pb_exec_walk_begin(void);
         nv2a_pb_exec_walk_begin();      /* the flip hold's vblank */
     }
-    words = pb_walk_segment(start_va, end_va, 0, &jumps, &unknown);
+    words = pb_walk_segment(start_va, end_va, 0, &jumps, &unknown, NULL);
 
     s_tot_words += words;
     s_tot_unknown += unknown;
     s_tot_jumps += jumps;
     s_tot_segments++;
+}
+
+/* Execute what the title submitted between the previous PUT and this one,
+ * the way the DMA engine does: from from_va, following every top-level JUMP,
+ * until the walk reaches to_va.
+ *
+ * The caller used to walk [previous PUT, PUT) as one flat range, stop at the
+ * first JUMP, and on a wrap guess the ring's ends from the highest and lowest
+ * PUT seen so far. Both lost commands. D3D wraps wherever the next batch no
+ * longer fits, so the wrap's JUMP is often past the highest PUT so far and
+ * its target below the lowest; and a JUMP inside a segment ended the walk
+ * with the rest of the segment unread. Brute Force lost whole runs of
+ * visibility-test reports that way: each test that never answered left a
+ * terrain chunk "pending" for good, and the terrain vanished.
+ *
+ * Returns where the next walk starts: to_va, or a little past it when a JUMP
+ * back landed there (see below). */
+uint32_t nv2a_pb_scan_to(uint32_t from_va, uint32_t to_va)
+{
+    static int told;
+    uint32_t words = 0, jumps = 0, unknown = 0, cur = from_va;
+    int hops;
+
+    if (!pb_walk_enabled() || from_va == to_va)
+        return to_va;
+    if (s_exec_enabled) {
+        extern void nv2a_pb_exec_walk_begin(void);
+        nv2a_pb_exec_walk_begin();
+    }
+    /* One hop per prerecorded pushbuffer: a level chains hundreds. The cap
+     * only stops a JUMP loop. */
+    for (hops = 0; hops < 4096; hops++) {
+        /* Behind the goal: walk up to it. Past it (the lap's tail, before
+         * the wrap): walk until the JUMP that ends the lap. */
+        uint32_t end = cur <= to_va ? to_va : cur + 0x400000u;
+        uint32_t target = 0;
+        words += pb_walk_segment(cur, end, 0, &jumps, &unknown, &target);
+        /* A called pushbuffer's JUMP back can land a little past PUT too
+         * (see the CALL case in pb_walk_segment): resume there. */
+        if (!target && cur <= to_va && s_walk_stop > to_va
+                && s_walk_stop - to_va <= 0x1000u) {
+            cur = s_walk_stop;
+            goto out;
+        }
+        if (!target && cur > to_va) {
+            static int said;
+            if (said++ < 8)
+                fprintf(stderr, "[PB] no JUMP within 4 MB of %08X (PUT %08X):"
+                        " the ring was reset, not wrapped?%c", cur, to_va, 10);
+        }
+        if (!target)
+            break;                        /* reached the goal */
+        if (!pb_target_ok(target, target, "top-level JUMP"))
+            break;
+        if (told < 8 && !(cur > to_va && target <= to_va)) {
+            told++;
+            fprintf(stderr, "[PB] following a JUMP inside a segment: walk"
+                    " %08X..%08X jumped to %08X%c", cur, to_va, target, 10);
+        }
+        {
+            /* In a traced frame, say where the stream went: draws from a
+             * prerecorded pushbuffer look like any others otherwise. */
+            extern int nv2a_pb_exec_ftrace_active(void);
+            if (nv2a_pb_exec_ftrace_active()) {
+                /* ... and what the target holds now (fixups patch it at
+                 * runtime). Only while tracing: this was once outside the
+                 * test and logged every JUMP of every frame. */
+                const uint32_t *t = (const uint32_t *)
+                    ((const uint8_t *)xbox_GetMemoryOffset() + target);
+                int k;
+                fprintf(stderr, "[FTRACE] -- pushbuffer JUMP at %08X (walk from %08X) -> %08X --%c",
+                        s_last_jump_at, cur, target, 10);
+                fprintf(stderr, "[FTRACE]    at target:");
+                for (k = 0; k < 12; k++)
+                    fprintf(stderr, " %08X", t[k]);
+                fprintf(stderr, "%c", 10);
+            }
+        }
+        cur = target;
+        if (cur == to_va)
+            break;
+        /* A JUMP back from a prerecorded pushbuffer can land a few words past
+         * PUT: D3D leaves room after its JUMP out and returns behind it, and
+         * kicks before writing more. The ring past that point is not written
+         * yet -- walking on would execute last lap's leftovers (stale draws,
+         * garbage JUMPs). Stop, and start the next walk from here. */
+        if (cur > to_va && cur - to_va <= 0x1000u)
+            goto out;
+    }
+    cur = to_va;
+out:
+    s_tot_words += words;
+    s_tot_unknown += unknown;
+    s_tot_jumps += jumps;
+    s_tot_segments++;
+    return cur;
 }

@@ -474,7 +474,68 @@ static int bridge_run_io_apcs(uint32_t alertable, uint32_t wait_mode);
 struct bridge_thread_start {
     recomp_func_t fn;
     uint32_t ctx1, ctx2, stack_top, obj_va, tls_size;
+    HANDLE started;     /* start gate (thread_gate_on), or NULL */
 };
+
+/* The start gate: a new worker runs until its first wait before its creator
+ * goes on.
+ *
+ * Titles lean on the console's scheduler here. Brute Force creates its file
+ * I/O worker (sub_00264300), raises its priority and calls Sleep(0). On the
+ * console that runs the worker, which builds its wait list and blocks in
+ * WaitForMultipleObjects (sub_00264620), before the main thread queues its
+ * first read. On the host the new thread spends that time in
+ * bridge_thread_main's setup, Sleep(0) returns at once, and the main thread
+ * queues the read first. The worker then waits on count+3 handles whose last
+ * slot is still 0. The wait fails, XAPI returns WAIT_FAILED, the worker
+ * exits, and the boot hangs at 2 flips with the main thread polling [req+5].
+ *
+ * Running the new thread first, up to its first wait or sleep, is a schedule
+ * the console can produce for any new thread and the one it does produce
+ * for a raised one. Bounded (THREAD_GATE_MS) for a thread that spins or
+ * waits on its creator by other means. On by default while guest threads
+ * are pinned to one core (RECOMP_GUEST_CPUS), the console-scheduling mode.
+ * RECOMP_THREAD_START_GATE=0/1 overrides that. */
+#define THREAD_GATE_MS 200
+static RECOMP_TLS HANDLE g_thread_started_ev;
+
+static int thread_gate_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_THREAD_START_GATE");
+        on = e && *e ? (*e != '0') : (xbox_GuestCpuMask() != 0);
+    }
+    return on;
+}
+
+/* The kernel calls a new thread's first turn ends at: the waits and sleeps,
+ * a yield, its own end. */
+static int thread_gate_point(uint32_t ordinal)
+{
+    switch (ordinal) {
+    case 99:                            /* KeDelayExecutionThread */
+    case 158: case 159:                 /* KeWaitFor{Multiple,Single}Object(s) */
+    case 223:                           /* NtRemoveIoCompletion */
+    case 230:                           /* NtSignalAndWaitForSingleObjectEx */
+    case 231:                           /* NtSuspendThread */
+    case 233: case 234: case 235:       /* NtWaitFor{Single,SingleEx,MultipleEx} */
+    case 238:                           /* NtYieldExecution */
+    case 258:                           /* PsTerminateSystemThread */
+        return 1;
+    default:
+        return 0;
+    }
+}
+
+static void thread_gate_open(void)
+{
+    if (g_thread_started_ev) {
+        SetEvent(g_thread_started_ev);
+        CloseHandle(g_thread_started_ev);
+        g_thread_started_ev = NULL;
+    }
+}
 
 /* Lay out a thread's TLS the way the Xbox kernel does.
  *
@@ -726,6 +787,7 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
     g_esp = s->stack_top;
     g_thread_stack_top = s->stack_top;
     g_thread_obj_va = s->obj_va;
+    g_thread_started_ev = s->started;
     {
         uint32_t tib = xbox_AllocThreadTib();
         if (tib)
@@ -753,6 +815,7 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
     guest_cpu_join();
     bridge_run_thread_inline(fn, ctx1, ctx2);
     guest_cpu_part();
+    thread_gate_open();
 
     fprintf(stderr, "  [KERNEL] worker thread returned (eax=0x%08X)\n", g_eax);
     fflush(stderr);
@@ -769,18 +832,35 @@ static DWORD WINAPI bridge_thread_main(LPVOID param)
 
 static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
                                   uint32_t ctx2, uint32_t stack_top,
-                                  uint32_t obj_va, uint32_t tls_size)
+                                  uint32_t obj_va, uint32_t tls_size,
+                                  HANDLE *gate)
 {
     struct bridge_thread_start *s = malloc(sizeof(*s));
     HANDLE th;
 
+    if (gate) *gate = NULL;
     if (!s) return NULL;
     s->fn = fn; s->ctx1 = ctx1; s->ctx2 = ctx2; s->stack_top = stack_top;
     s->obj_va = obj_va;
     s->tls_size = tls_size;
+    s->started = NULL;
+    /* Two handles to one event: the thread sets and closes its own, the
+     * creator waits on and closes the other, whichever finishes first. */
+    if (gate && thread_gate_on()) {
+        HANDLE ev = CreateEventW(NULL, TRUE, FALSE, NULL);
+        if (ev && DuplicateHandle(GetCurrentProcess(), ev, GetCurrentProcess(),
+                                  &s->started, 0, FALSE, DUPLICATE_SAME_ACCESS))
+            *gate = ev;
+        else if (ev)
+            CloseHandle(ev);
+    }
 
     th = CreateThread(NULL, 0, bridge_thread_main, s, 0, NULL);
-    if (!th) free(s);
+    if (!th) {
+        if (s->started) CloseHandle(s->started);
+        if (gate && *gate) { CloseHandle(*gate); *gate = NULL; }
+        free(s);
+    }
     /* Record the game thread so a host-tick-driven title's watchdog can sample
      * it via xbox_thread_debug_handle. Harmless for default-model titles: they
      * spawn workers too, but never read it back. See kernel_thread.c. */
@@ -794,13 +874,15 @@ static HANDLE bridge_spawn_thread(recomp_func_t fn, uint32_t ctx1,
  * of the host thread handle, which is what KeWaitForSingleObject waits on. */
 static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
                                         uint32_t ctx2, uint32_t stack_top,
-                                        uint32_t handle_va, uint32_t tls_size)
+                                        uint32_t handle_va, uint32_t tls_size,
+                                        int gated)
 {
     uint32_t obj = thobj_alloc();
-    HANDLE th, shadow = NULL;
+    HANDLE th, shadow = NULL, gate = NULL;
 
     thobj_ref(obj);
-    th = bridge_spawn_thread(fn, ctx1, ctx2, stack_top, obj, tls_size);
+    th = bridge_spawn_thread(fn, ctx1, ctx2, stack_top, obj, tls_size,
+                             gated ? &gate : NULL);
     if (!th) {
         thobj_unref(obj);   /* the thread's own: it never ran */
     } else {
@@ -811,6 +893,14 @@ static HANDLE bridge_spawn_guest_thread(recomp_func_t fn, uint32_t ctx1,
             bridge_write_handle(handle_va, th);
             thobj_attach_token(BRIDGE_MEM32(handle_va), obj);
         }
+    }
+    if (gate) {     /* the start gate: let it run to its first wait */
+        if (WaitForSingleObject(gate, THREAD_GATE_MS) != WAIT_OBJECT_0) {
+            fprintf(stderr, "  [KERNEL] new thread did not reach a wait in %d ms;"
+                            " its creator goes on\n", THREAD_GATE_MS);
+            fflush(stderr);
+        }
+        CloseHandle(gate);
     }
     thobj_unref(obj);
     return th;
@@ -944,7 +1034,7 @@ static void bridge_PsCreateSystemThreadEx(void)
                 } else {
                     bridge_spawn_guest_thread(fn, start_context1, start_context2,
                                               stack_top, xbox_handle_ptr,
-                                              tls_size);
+                                              tls_size, !STACK_ARG(7));
                     fprintf(stderr, "  [KERNEL] PsCreateSystemThreadEx: spawned "
                             "worker 0x%08X (ctx=0x%08X, stack top 0x%08X)\n",
                             start_routine, start_context1, stack_top);
@@ -2207,6 +2297,106 @@ static void bridge_NtWaitForSingleObjectEx(void)
  * bogus Count would otherwise read arbitrary guest memory onto the stack;
  * MAXIMUM_WAIT_OBJECTS is the real kernel's own limit.
  */
+/* RECOMP_WAIT_LOG: multi-object waits still blocked are listed by the
+ * kernel summary (every 2 s), with each object's current state and the
+ * RECOMP_PEEK values. A hang whose thread sits in a wait says nothing in
+ * the log otherwise: the wait never returns, so nothing after it prints. */
+#define BWAIT_SLOTS 8
+#define BWAIT_OBJS  16
+static struct {
+    volatile LONG busy;
+    DWORD tid;
+    ULONGLONG t0;
+    uint32_t count, array_va;
+    uint32_t tokens[BWAIT_OBJS];
+    HANDLE handles[BWAIT_OBJS];
+} s_bwait[BWAIT_SLOTS];
+
+static int bwait_log_on(void)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RECOMP_WAIT_LOG");
+        on = e && *e && strcmp(e, "0") != 0;
+    }
+    return on;
+}
+
+static int bwait_enter(uint32_t count, uint32_t array_va, const HANDLE *h)
+{
+    int s;
+    uint32_t i;
+
+    if (!bwait_log_on())
+        return -1;
+    for (s = 0; s < BWAIT_SLOTS; s++)
+        if (InterlockedCompareExchange(&s_bwait[s].busy, 2, 0) == 0)
+            break;
+    if (s == BWAIT_SLOTS)
+        return -1;
+    s_bwait[s].tid = GetCurrentThreadId();
+    s_bwait[s].t0 = GetTickCount64();
+    s_bwait[s].count = count;
+    s_bwait[s].array_va = array_va;
+    for (i = 0; i < count && i < BWAIT_OBJS; i++) {
+        s_bwait[s].tokens[i] = BRIDGE_MEM32(array_va + i * 4);
+        s_bwait[s].handles[i] = h[i];
+    }
+    InterlockedExchange(&s_bwait[s].busy, 1);
+    return s;
+}
+
+static void bwait_leave(int s)
+{
+    if (s >= 0)
+        InterlockedExchange(&s_bwait[s].busy, 0);
+}
+
+/* The event's state without changing it (a zero-timeout wait would
+ * consume a synchronization event). -1 when it cannot be read. */
+static int bwait_event_state(HANDLE h)
+{
+    typedef LONG (NTAPI *query_fn)(HANDLE, int, PVOID, ULONG, PULONG);
+    static query_fn q;
+    struct { int type; LONG state; } info;
+
+    if (!q)
+        q = (query_fn)(void *)GetProcAddress(GetModuleHandleA("ntdll.dll"),
+                                             "NtQueryEvent");
+    if (!q || !h || q(h, 0 /* EventBasicInformation */, &info,
+                      sizeof info, NULL) < 0)
+        return -1;
+    return info.state != 0;
+}
+
+static void bwait_report(void)
+{
+    int s;
+    uint32_t i;
+    ULONGLONG now;
+
+    if (!bwait_log_on())
+        return;
+    now = GetTickCount64();
+    for (s = 0; s < BWAIT_SLOTS; s++) {
+        if (s_bwait[s].busy != 1 || now - s_bwait[s].t0 < 1000)
+            continue;
+        fprintf(stderr, "  [WAIT] tid=%lu blocked %llu ms in NtWaitForMultipleObjectsEx,"
+                " %u objects from %08X (array now:",
+                (unsigned long)s_bwait[s].tid,
+                (unsigned long long)(now - s_bwait[s].t0),
+                s_bwait[s].count, s_bwait[s].array_va);
+        for (i = 0; i < s_bwait[s].count && i < BWAIT_OBJS; i++)
+            fprintf(stderr, " %08X", BRIDGE_MEM32(s_bwait[s].array_va + i * 4));
+        fprintf(stderr, ")\n");
+        for (i = 0; i < s_bwait[s].count && i < BWAIT_OBJS; i++)
+            fprintf(stderr, "  [WAIT]   [%u] token %08X host %p signalled %d\n", i,
+                    s_bwait[s].tokens[i], s_bwait[s].handles[i],
+                    bwait_event_state(s_bwait[s].handles[i]));
+    }
+    xbox_PeekSample("wait peek");
+}
+
 static void bridge_NtWaitForMultipleObjectsEx(void)
 {
     uint32_t count       = STACK_ARG(0);
@@ -2240,9 +2430,13 @@ static void bridge_NtWaitForMultipleObjectsEx(void)
 
     if (bridge_run_io_apcs(alertable, wait_mode))
         return;
-    g_eax = (uint32_t)xbox_NtWaitForMultipleObjectsEx(
-        count, handles, wait_type, (BOOLEAN)alertable,
-        XBOX_TO_NATIVE(timeout_ptr));
+    {
+        int ws = bwait_enter(count, handles_va, handles);
+        g_eax = (uint32_t)xbox_NtWaitForMultipleObjectsEx(
+            count, handles, wait_type, (BOOLEAN)alertable,
+            XBOX_TO_NATIVE(timeout_ptr));
+        bwait_leave(ws);
+    }
 }
 
 /*
@@ -4763,8 +4957,42 @@ static void bridge_NtReadFile(void)
         off.HighPart = (LONG)BRIDGE_MEM32(offset_va + 4);
         poff = &off;
     }
-    g_eax = (uint32_t)xbox_NtReadFile(handle, NULL, NULL, NULL, &ios,
-                XBOX_TO_NATIVE(buffer_va), length, poff);
+    /* RECOMP_WATCH_WRITE (the game's main.c guards that page to catch CPU
+     * writes): a file read is the other way the dword can be filled, and a
+     * read into a guarded page fails, so lift the guard for the read, say
+     * where the data came from, and put it back. */
+    {
+        static int ww_init;
+        static uint32_t ww_va;
+        uint8_t *ww_page = NULL;
+        DWORD ww_old;
+        if (!ww_init) {
+            const char *e = getenv("RECOMP_WATCH_WRITE");
+            ww_va = e && *e ? (uint32_t)strtoul(e, NULL, 0) : 0;
+            ww_init = 1;
+        }
+        if (ww_va && length && (ww_va & ~0xFFFu) < buffer_va + length
+                && buffer_va < (ww_va & ~0xFFFu) + 0x1000u) {
+            ww_page = (uint8_t *)((uintptr_t)XBOX_TO_NATIVE(ww_va) & ~(uintptr_t)0xFFF);
+            VirtualProtect(ww_page, 4096, PAGE_READWRITE, &ww_old);
+        }
+        g_eax = (uint32_t)xbox_NtReadFile(handle, NULL, NULL, NULL, &ios,
+                    XBOX_TO_NATIVE(buffer_va), length, poff);
+        if (ww_page) {
+            if (ww_va >= buffer_va && ww_va + 4 <= buffer_va + length) {
+                uint32_t v = *(volatile uint32_t *)XBOX_TO_NATIVE(ww_va);
+                float f;
+                memcpy(&f, &v, 4);
+                fprintf(stderr, "[WATCH] file read filled %08X: buffer %08X len %u"
+                        " file offset %lld (+0x%X) caller %08X -> %08X (%g)\n",
+                        ww_va, buffer_va, length,
+                        poff ? (long long)off.QuadPart : -1LL,
+                        ww_va - buffer_va, g_xbox_kernel_caller, v, f);
+                fflush(stderr);
+            }
+            VirtualProtect(ww_page, 4096, PAGE_READWRITE | PAGE_GUARD, &ww_old);
+        }
+    }
 
     /* What a read actually delivered. A decoder that rejects its input cannot
      * say whether the bytes were wrong or the read was, and the two look
@@ -4777,7 +5005,17 @@ static void bridge_NtReadFile(void)
          * whatever precedes the file it actually wants, and a read that stops
          * early looks identical to one that never started -- until you can
          * see where each one landed. */
-        if (poff)
+        /* Off unless RECOMP_READ_LOG is set: a title that parses its
+         * assets a few bytes per NtReadFile logs ~5,000 lines a second here,
+         * and writing them to an unbuffered stderr dominates the run. */
+        static int s_read_log = -1;
+        if (s_read_log < 0) {
+            const char *e = getenv("RECOMP_READ_LOG");
+            s_read_log = (e && *e && *e != '0');
+        }
+        if (!s_read_log)
+            ;
+        else if (poff)
             fprintf(stderr, "  [READ] from=0x%08X ev=%08X apc=%08X @%lld want=%u got=%u st=0x%08X  %02X %02X %02X %02X\n",
                     g_xbox_kernel_caller, STACK_ARG(1), STACK_ARG(2),
                     (long long)off.QuadPart, length, got,
@@ -4790,7 +5028,8 @@ static void bridge_NtReadFile(void)
                     length, got, (uint32_t)ios.Status,
                     got > 0 ? p[0] : 0, got > 1 ? p[1] : 0,
                     got > 2 ? p[2] : 0, got > 3 ? p[3] : 0);
-        fflush(stderr);
+        if (s_read_log)
+            fflush(stderr);
     }
     bridge_write_iostatus(iostatus, ios.Status, (uint32_t)ios.Information);
     bridge_complete_file_io(STACK_ARG(1), STACK_ARG(2), STACK_ARG(3),
@@ -9330,7 +9569,7 @@ static void bridge_PsCreateSystemThread(void)
                     bridge_run_thread_inline(fn, start_context1, start_context2);
                 } else {
                     bridge_spawn_guest_thread(fn, start_context1, start_context2,
-                                              stack_top, xbox_handle_ptr, 0);
+                                              stack_top, xbox_handle_ptr, 0, 1);
                 }
             }
         } else {
@@ -10912,6 +11151,10 @@ static void kernel_thunk_dispatch_body(void)
     ordinal = g_slot_ordinals[slot];
     bridge = g_slot_bridges[slot];
 
+    /* A new thread's first wait ends its first turn (the start gate). */
+    if (g_thread_started_ev && thread_gate_point(ordinal))
+        thread_gate_open();
+
     g_kernel_call_count++;
     if (ordinal < XBOX_KERNEL_THUNK_TABLE_SIZE)
         g_ordinal_calls[ordinal]++;
@@ -10957,6 +11200,7 @@ static void kernel_thunk_dispatch_body(void)
                             (unsigned long long)g_ordinal_calls[best]);
                 }
             }
+            bwait_report();
             fflush(stderr);
             last_summary_tick = now;
         }

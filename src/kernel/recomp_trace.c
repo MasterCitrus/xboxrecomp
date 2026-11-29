@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stddef.h>
+#include <time.h>
 
 #include "xbox_memory_layout.h"
 
@@ -143,9 +144,66 @@ static void prof_count(const char *name, uint32_t va)
     g_prof_full = 1;
 }
 
+/* RECOMP_TRACE_GATE=<file>: trace only while the file exists, and with the
+ * caller chain. A traced draw function runs hundreds of times a frame;
+ * ungated, the budget is gone in the menus long before the scene that
+ * matters. The file is looked for at most every 50 ms. Returns -1 with no
+ * gate, else whether it is open. */
+static int trace_gate(void)
+{
+    static const char *gate = (const char *)-1;
+    static clock_t checked;
+    static int open_now;
+    clock_t now;
+
+    if (gate == (const char *)-1)
+        gate = getenv("RECOMP_TRACE_GATE");
+    if (!gate)
+        return -1;
+    now = clock();
+    if (now - checked > CLOCKS_PER_SEC / 20) {
+        FILE *f = fopen(gate, "rb");
+        open_now = f != NULL;
+        if (f) fclose(f);
+        checked = now;
+    }
+    return open_now;
+}
+
+static int trace_gated(void)
+{
+    return trace_gate() >= 0;
+}
+
 void recomp_trace_enter(const char *name, uint32_t va)
 {
     if (prof_enabled()) { prof_count(name, va); return; }
+    {
+        int g = trace_gate();
+        if (g == 0)
+            return;
+        if (g > 0) {
+            const uint8_t *mem = (const uint8_t *)xbox_GetMemoryOffset();
+            const uint32_t *sp = (const uint32_t *)(mem + g_esp);
+            int i, shown = 0;
+            if (!trace_budget()) return;
+            fprintf(stderr, "[TRACE] -> %s (0x%08X) eax=%08X ecx=%08X edx=%08X"
+                    " arg %08X %08X chain", name, va, g_eax, g_ecx, g_edx,
+                    sp[1], sp[2]);
+            /* Return addresses are anything in the title's code; values left
+             * over from returned calls show up too, so it is a heuristic
+             * chain, innermost first. */
+            for (i = 0; i < 192 && shown < 12; i++) {
+                uint32_t v = sp[i];
+                if (v >= 0x00012000u && v < 0x00386340u) {
+                    fprintf(stderr, " %08X", v);
+                    shown++;
+                }
+            }
+            fputc('\n', stderr);
+            return;
+        }
+    }
     if (!trace_budget()) return;
     /* The return address as well as the registers: at entry it is still at
      * [esp], and it names the call site, which is the thing a trace of "who
@@ -208,6 +266,11 @@ void recomp_trace_enter(const char *name, uint32_t va)
 void recomp_trace_exit(const char *name, uint32_t va)
 {
     if (prof_enabled()) return;     /* entries alone carry the count */
+    if (trace_gated()) {
+        /* Gated: exits print only while the gate is open. */
+        if (trace_gate() <= 0)
+            return;
+    }
     if (!trace_budget()) return;
     fprintf(stderr, "[TRACE] <- %s (0x%08X)  esp=%08X eax=%08X ecx=%08X "
             "esi=%08X edi=%08X ebx=%08X\n",
@@ -220,7 +283,7 @@ void recomp_trace_exit(const char *name, uint32_t va)
  * bytes per call is only visible from a sample taken before it. */
 void recomp_trace_esp(const char *name, const char *tag)
 {
-    if (prof_enabled()) return;
+    if (prof_enabled() || trace_gated()) return;
     if (!trace_budget()) return;
     fprintf(stderr, "[ESP] %s @%s  esp=%08X esi=%08X edi=%08X\n",
             name, tag, g_esp, g_esi, g_edi);

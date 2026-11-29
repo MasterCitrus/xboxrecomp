@@ -290,6 +290,18 @@ _HARNESS = '''/* generated -- a real title's own code, lifted and run against it
 RECOMP_TLS uint32_t g_eax, g_ecx, g_edx, g_esp, g_ebx, g_esi, g_edi;
 RECOMP_TLS uint32_t g_eflags;
 RECOMP_TLS uint32_t g_seh_ebp, g_ebp;
+/* Runtime symbols the lifter now references: the direction flag (pushfd,
+ * string ops) and the cpuid handler. Host cpuid here, so a lifted function
+ * sees what the native call beside it sees. */
+RECOMP_TLS int g_df;
+#include <intrin.h>
+void xbox_Cpuid(uint32_t leaf, uint32_t subleaf, uint32_t out[4])
+{
+    int r[4];
+    __cpuidex(r, (int)leaf, (int)subleaf);
+    out[0] = (uint32_t)r[0]; out[1] = (uint32_t)r[1];
+    out[2] = (uint32_t)r[2]; out[3] = (uint32_t)r[3];
+}
 RECOMP_TLS double g_fp_stack[8]; RECOMP_TLS int g_fp_top;
 RECOMP_TLS uint16_t g_fp_control_word = 0x027F; RECOMP_TLS uint32_t g_mxcsr = 0x1F80; RECOMP_TLS int g_fp_cmp; RECOMP_TLS uint16_t g_fp_cc = 0x4000;
 RECOMP_TLS RecompXmm g_xmm0,g_xmm1,g_xmm2,g_xmm3,g_xmm4,g_xmm5,g_xmm6,g_xmm7;

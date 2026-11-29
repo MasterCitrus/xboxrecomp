@@ -53,6 +53,24 @@ int  nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
 /* Direct access, for the self-test. */
 void nv2a_vsh_set_constant(uint32_t index, const float v[4]);
 const float *nv2a_vsh_constant(uint32_t index);   /* for traces */
+uint32_t nv2a_vsh_program_hash(void);              /* for traces */
+/* 1 when nv2a_vsh_run may be called from several threads at once for the
+ * current program: the decoded interpreter, already decoded (call it once
+ * first), and a program that cannot write constants. */
+int nv2a_vsh_parallel_ok(void);
+
+/* The current program as HLSL, for a GPU back end: writes into buf a
+ *   void vsh_prog(float4 v[16], out float4 P, out float4 O[13])
+ * that does what nv2a_vsh_run does (P is oPos, O[k] the output registers:
+ * 3 d0, 4 d1, 5 fog, 9-12 texture coordinates; the colours unclamped) and
+ * reads the constants from VC[192] (a cbuffer the caller declares). Returns
+ * the length, or 0 when the program cannot run there (it writes constants)
+ * or buf is too small. */
+size_t nv2a_vsh_hlsl(char *buf, size_t cap);
+/* All 192 constants, contiguous, and a counter bumped on every write. */
+const float *nv2a_vsh_constants(void);
+uint32_t nv2a_vsh_constant_revision(void);
+void nv2a_vsh_dump_current(void);                  /* for traces */
 /* One component of a constant, raw bits: the viewport methods write c[58]
  * (scale) and c[59] (offset) a word at a time rather than via _CONSTANT. */
 void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word);

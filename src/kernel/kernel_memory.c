@@ -14,6 +14,8 @@
 #if defined(_WIN32)
 /* _aligned_malloc/_aligned_free; POSIX gets them from win32_compat.h */
 #include <malloc.h>
+#include <stdlib.h>
+#include <stdio.h>
 #endif
 
 /* ============================================================================
@@ -142,9 +144,31 @@ NTSTATUS __stdcall xbox_MmQueryStatistics(PXBOX_MM_STATISTICS MemoryStatistics)
     /* Xbox has 64MB RAM. Report plausible values. */
     ULONG page_size = 4096;
     MemoryStatistics->TotalPhysicalPages = 64 * 1024 * 1024 / page_size; /* 16384 pages */
-    MemoryStatistics->AvailablePages = (ULONG)(ms.ullAvailPhys / page_size);
-    if (MemoryStatistics->AvailablePages > MemoryStatistics->TotalPhysicalPages)
-        MemoryStatistics->AvailablePages = MemoryStatistics->TotalPhysicalPages / 2;
+    /* Free memory as the console would report it: 64 MB less what the guest
+     * has been handed (contiguous window and heap) and a kernel allowance.
+     * This used to be the host's free memory, capped to a flat 32 MB on any
+     * machine with more than 64 MB free -- whatever the title had used. A
+     * title that sizes its main heap from AvailablePages (Brute Force does)
+     * then built a heap too small for its larger levels and ran out of it.
+     * RECOMP_MM_AVAIL_KB overrides the figure. */
+    {
+        extern uint32_t xbox_ContiguousInUseBytes(void);
+        extern uint32_t xbox_HeapUsedBytes(void);
+        const uint64_t total = 64ull * 1024 * 1024;
+        const uint64_t kernel = 2ull * 1024 * 1024;
+        uint64_t used = (uint64_t)xbox_ContiguousInUseBytes()
+                      + (uint64_t)xbox_HeapUsedBytes() + kernel;
+        uint64_t avail = used < total ? total - used : 0;
+        const char *ov = getenv("RECOMP_MM_AVAIL_KB");
+        if (ov && *ov)
+            avail = (uint64_t)strtoul(ov, NULL, 0) * 1024u;
+        MemoryStatistics->AvailablePages = (ULONG)(avail / page_size);
+        fprintf(stderr, "  [MEM] MmQueryStatistics: %u KB available (contig %u KB, heap %u KB in use)%s\n",
+                (unsigned)(avail / 1024), xbox_ContiguousInUseBytes() / 1024u,
+                xbox_HeapUsedBytes() / 1024u, (ov && *ov) ? " [RECOMP_MM_AVAIL_KB]" : "");
+        fflush(stderr);
+    }
+    (void)ms;
 
     return STATUS_SUCCESS;
 }

@@ -144,6 +144,11 @@ strnicmp stricmp strcmpi stricoll strlwr strupr strrev strset strnset
 itoa ltoa ultoa ecvt fcvt gcvt swab
 logb logbf scalb scalbn ilogb significand drem j0 j1 jn y0 y1 yn gamma
 _ftol _ftol2 _alldiv _aulldiv _allmul _allrem _aullrem _allshl _allshr _aullshr
+""".split()) | set("""
+freopen fdopen fileno fcloseall flushall fgetchar fputchar getw putw rmtmp
+tempnam tmpnam unlink fsopen popen pclose perror vprintf vscanf vfscanf
+vsscanf putchar getchar puts gets clearerr fgetpos fsetpos
+onexit putenv mblen strtoll strtoull atoll llabs lldiv quick_exit
 """.split())
 
 RESERVED = C_KEYWORDS | C_STDLIB

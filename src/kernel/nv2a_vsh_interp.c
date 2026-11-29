@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 
 static uint32_t s_program[NV2A_VSH_SLOTS][4];
 static float    s_const[NV2A_VSH_CONSTANTS][4];
@@ -93,8 +94,11 @@ void nv2a_vsh_set_constant_load(uint32_t index)
         fprintf(stderr, "  [VSH] constant load -> c[%u]\n", index);
 }
 
+static uint32_t s_const_rev;      /* bumped on every constant write */
+
 void nv2a_vsh_constant_word(uint32_t word)
 {
+    s_const_rev++;
     if (s_const_load < NV2A_VSH_CONSTANTS)
         memcpy(&s_const[s_const_load][s_const_word], &word, 4);
     else if (vsh_dump_enabled()) {
@@ -119,6 +123,7 @@ void nv2a_vsh_constant_word(uint32_t word)
 
 void nv2a_vsh_set_constant(uint32_t index, const float v[4])
 {
+    s_const_rev++;
     if (index < NV2A_VSH_CONSTANTS)
         memcpy(s_const[index], v, sizeof s_const[index]);
 }
@@ -203,6 +208,7 @@ const float *nv2a_vsh_constant(uint32_t index)
 
 void nv2a_vsh_constant_component(uint32_t index, uint32_t comp, uint32_t word)
 {
+    s_const_rev++;
     if (index < NV2A_VSH_CONSTANTS && comp < 4)
         memcpy(&s_const[index][comp], &word, 4);
 }
@@ -506,6 +512,124 @@ static void dec_program(void)
     s_dec_valid = 1;
 }
 
+/* ---- the same program as HLSL, for a GPU back end ----------------------- */
+
+const float *nv2a_vsh_constants(void) { return s_const[0]; }
+uint32_t nv2a_vsh_constant_revision(void) { return s_const_rev; }
+
+typedef struct { char *p; size_t left; int full; } HBuf;
+
+static void hput(HBuf *b, const char *fmt, ...)
+{
+    va_list ap;
+    int n;
+    if (b->full)
+        return;
+    va_start(ap, fmt);
+    n = vsnprintf(b->p, b->left, fmt, ap);
+    va_end(ap);
+    if (n < 0 || (size_t)n >= b->left) {
+        b->full = 1;
+        return;
+    }
+    b->p += n;
+    b->left -= (size_t)n;
+}
+
+static void hsrc(HBuf *b, const DecSrc *d)
+{
+    static const char xyzw[] = "xyzw";
+    if (d->neg)
+        hput(b, "-");
+    if (d->mux == DEC_TEMP)
+        hput(b, "R[%u]", d->idx);
+    else if (d->mux == DEC_INPUT)
+        hput(b, "v[%u]", d->idx);
+    else if (!d->rel)
+        hput(b, "VC[%u]", d->c < NV2A_VSH_CONSTANTS ? d->c : 0);
+    else
+        hput(b, "VC[cidx(%d + a0)]", (int)d->c);
+    hput(b, ".%c%c%c%c", xyzw[d->sw[0]], xyzw[d->sw[1]], xyzw[d->sw[2]], xyzw[d->sw[3]]);
+}
+
+static void hmask(HBuf *b, const char *dst, const char *src, uint32_t mask)
+{
+    if (mask & 8) hput(b, " %s.x = %s.x;", dst, src);
+    if (mask & 4) hput(b, " %s.y = %s.y;", dst, src);
+    if (mask & 2) hput(b, " %s.z = %s.z;", dst, src);
+    if (mask & 1) hput(b, " %s.w = %s.w;", dst, src);
+}
+
+/* Each instruction as one block: read the three sources (with a0 as it
+ * stands), the MAC and ILU results, then the writes -- the order of
+ * vsh_run_decoded, with run_mac's and run_ilu's arithmetic. */
+size_t nv2a_vsh_hlsl(char *buf, size_t cap)
+{
+    static const char *const mac[14] = {
+        "A", "A", "A * B", "A + C", "A * B + C",
+        "dot(A.xyz, B.xyz).xxxx", "(dot(A.xyz, B.xyz) + B.w).xxxx", "dot(A, B).xxxx",
+        "float4(1.0, A.y * B.y, A.z, B.w)", "min(A, B)", "max(A, B)",
+        "float4(A < B)", "float4(A >= B)", "A" };
+    HBuf b;
+    uint32_t i;
+    char dst[16];
+
+    if (s_cxt_write || !cap)
+        return 0;
+    if (!s_dec_valid || s_dec_rev != s_program_revision)
+        dec_program();
+    b.p = buf; b.left = cap; b.full = 0;
+    hput(&b, "void vsh_prog(float4 v[16], out float4 P, out float4 O[13]) {\n"
+             "  float4 R[13]; int a0 = 0; [unroll] for (int k = 0; k < 13; k++) { R[k] = 0; O[k] = 0; }\n"
+             "  O[3].w = 1; O[4].w = 1; O[9].w = 1; O[10].w = 1; O[11].w = 1; O[12].w = 1;\n");
+    for (i = 0; i < s_dec_count; i++) {
+        const DecIns *d = &s_dec[i];
+        hput(&b, "  { float4 A = 0, B = 0, C = 0, M = 0, I = 0;");
+        if (d->reads & 1) { hput(&b, " A = "); hsrc(&b, &d->src[0]); hput(&b, ";"); }
+        if (d->reads & 2) { hput(&b, " B = "); hsrc(&b, &d->src[1]); hput(&b, ";"); }
+        if (d->reads & 4) { hput(&b, " C = "); hsrc(&b, &d->src[2]); hput(&b, ";"); }
+        if (d->mac) {
+            hput(&b, " M = %s;", d->mac < 14 ? mac[d->mac] : "A");
+            if (d->mac == 13)
+                hput(&b, " a0 = (int)floor(A.x + 0.001);");
+        }
+        switch (d->ilu) {
+        case 1: hput(&b, " I = C;"); break;
+        case 2: hput(&b, " I = (1.0 / C.x).xxxx;"); break;
+        case 3: hput(&b, " I = rcc(C.x).xxxx;"); break;
+        case 4: hput(&b, " I = rsqrt(abs(C.x)).xxxx;"); break;
+        case 5: hput(&b, " I = ilu_exp(C.x);"); break;
+        case 6: hput(&b, " I = ilu_log(C.x);"); break;
+        case 7: hput(&b, " I = ilu_lit(C);"); break;
+        default: break;
+        }
+        if (d->mac_mask && d->mac_dst != DEC_NO_DST) {
+            snprintf(dst, sizeof dst, "R[%u]", d->mac_dst);
+            hmask(&b, dst, "M", d->mac_mask);
+        }
+        if (d->ilu_mask && d->ilu_dst != DEC_NO_DST) {
+            snprintf(dst, sizeof dst, "R[%u]", d->ilu_dst);
+            hmask(&b, dst, "I", d->ilu_mask);
+        }
+        if (d->omask && d->to_o) {
+            const char *src = d->from_ilu ? "I" : "M";
+            if (d->oaddr == 0)
+                hmask(&b, "R[12]", src, d->omask);
+            else if (d->oaddr < 13) {
+                snprintf(dst, sizeof dst, "O[%u]", d->oaddr);
+                hmask(&b, dst, src, d->omask);
+            }
+        }
+        hput(&b, " }\n");
+        if (d->final)
+            break;
+    }
+    hput(&b, "  P = R[12];\n}\n");
+    if (b.full)
+        return 0;
+    return (size_t)(b.p - buf);
+}
+
 static vec4 dec_read(const DecSrc *d, const float in[NV2A_VSH_INPUTS][4],
                      const vec4 *regs, int a0)
 {
@@ -569,8 +693,10 @@ static int vsh_run_decoded(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *ou
         if (d->omask) {
             const vec4 *src = d->from_ilu ? &ires : &mres;
             if (!d->to_o) {                               /* to c[] */
-                if (s_cxt_write && d->oaddr < NV2A_VSH_CONSTANTS)
+                if (s_cxt_write && d->oaddr < NV2A_VSH_CONSTANTS) {
                     write_masked(s_const[d->oaddr], src, d->omask);
+                    s_const_rev++;
+                }
             } else if (d->oaddr == 0) {
                 write_masked(regs[12].v, src, d->omask);
             } else if (d->oaddr < 13) {
@@ -587,9 +713,37 @@ static int vsh_run_decoded(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *ou
 
 static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out);
 
+/* Identity of the program at the start slot, by content (FNV-1a over its
+ * words up to FINAL), and its disassembly: for the frame trace. */
+uint32_t nv2a_vsh_program_hash(void)
+{
+    uint32_t h = 2166136261u, t;
+    int i;
+    for (t = s_start_slot; t < NV2A_VSH_SLOTS; t++) {
+        for (i = 0; i < 4; i++)
+            h = (h ^ s_program[t][i]) * 16777619u;
+        if (field(s_program[t], 3, 0, 1))
+            break;
+    }
+    return h;
+}
+
+void nv2a_vsh_dump_current(void)
+{
+    dump_program(s_start_slot);
+}
+
+static int s_run_mode = -1;          /* 0 fields, 1 decoded, 2 both, compared */
+
+int nv2a_vsh_parallel_ok(void)
+{
+    return s_run_mode == 1 && !s_cxt_write && s_dec_valid
+        && s_dec_rev == s_program_revision;
+}
+
 int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
 {
-    static int mode = -1;            /* 0 fields, 1 decoded, 2 both, compared */
+#define mode s_run_mode
 
     if (mode < 0) {
         const char *d = getenv("RECOMP_VSH_DECODED");
@@ -625,6 +779,7 @@ int nv2a_vsh_run(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
         return r2;
     }
     return vsh_run_fields(in, out);
+#undef mode
 }
 
 static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out)
@@ -692,8 +847,10 @@ static int vsh_run_fields(const float in[NV2A_VSH_INPUTS][4], Nv2aVshOutput *out
         if (omask) {
             const vec4 *src = field(ins, 3, 2, 1) ? &ires : &mres;
             if (!field(ins, 3, 11, 1)) {                  /* to c[] */
-                if (s_cxt_write && oaddr < NV2A_VSH_CONSTANTS)
+                if (s_cxt_write && oaddr < NV2A_VSH_CONSTANTS) {
                     write_masked(s_const[oaddr], src, omask);
+                    s_const_rev++;
+                }
             } else if (oaddr == 0) {
                 write_masked(opos.v, src, omask);
             } else if (oaddr < 13) {

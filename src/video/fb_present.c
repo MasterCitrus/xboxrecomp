@@ -269,8 +269,31 @@ static void fb_toggle_fullscreen(HWND h)
     }
 }
 
+/* F9 in the window toggles frame capture: while it is on, the executor dumps
+ * every presented frame (RECOMP_FB_DUMP must name the prefix) and logs a
+ * marker, so a person playing can record the moment a glitch shows. */
+static volatile LONG s_fb_capture;
+extern void nv2a_pb_exec_set_capture(int on);   /* kernel/nv2a_pb_exec.c */
+
 static LRESULT CALLBACK fb_wndproc(HWND h, UINT m, WPARAM w, LPARAM l)
 {
+    if (m == WM_KEYDOWN && w == VK_F9 && !(l & (1 << 30))) {
+        LONG on = !s_fb_capture;
+        InterlockedExchange(&s_fb_capture, on);
+        nv2a_pb_exec_set_capture((int)on);
+        fprintf(stderr, "[CAPTURE] F9: frame capture %s\n", on ? "ON" : "OFF");
+        fflush(stderr);
+        SetWindowTextA(h, on ? "Brute Force - RECORDING (F9 to stop)"
+                             : "Brute Force");
+        return 0;
+    }
+    if (m == WM_KEYDOWN && w == VK_F8 && !(l & (1 << 30))) {
+        extern void nv2a_pb_exec_trace_now(void);   /* kernel/nv2a_pb_exec.c */
+        nv2a_pb_exec_trace_now();
+        fprintf(stderr, "[CAPTURE] F8: frame trace requested%c", 10);
+        fflush(stderr);
+        return 0;
+    }
     /* First press only (bit 30: the key was already down), and with Alt held
      * (bit 29) for Enter; neither reaches the key table. */
     if ((m == WM_SYSKEYDOWN && w == VK_RETURN && (l & (1 << 29)) && !(l & (1 << 30)))

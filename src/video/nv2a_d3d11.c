@@ -456,6 +456,12 @@ typedef struct {
      * Bink movies are blitted straight into the back buffer after a clear. */
     uint64_t mem_hash;
     unsigned checked_flip;
+    /* A copy of guest memory as of that same moment, so a CPU write can be
+     * narrowed to the pixels it changed (and merged in order with the GPU's
+     * draws), plus a sparse hash of it for cheap checks between draws. */
+    uint8_t *snap;
+    uint64_t probe;
+    unsigned cpu_flip;                  /* last flip a CPU write was seen; 0 none */
 } ColorSurf;
 
 typedef struct {
@@ -490,25 +496,133 @@ static uint64_t mem_hash(uint32_t va, uint32_t bytes)
     return h;
 }
 
-/* The CPU has written the surface since we last synced: take its pixels. */
-static void color_refresh_from_guest(ColorSurf *c)
+/* One qword every 64 bytes: a movie frame changes far more than that, and a
+ * write it misses is still caught by the full hash at the next flip. */
+static uint64_t buf_probe(const void *buf, uint32_t bytes)
+{
+    const uint64_t *p = (const uint64_t *)buf;
+    uint64_t h = 1469598103934665603ull;
+    uint32_t i, n = bytes / 8;
+    for (i = 0; i < n; i += 8)
+        h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+static uint64_t buf_hash(const void *buf, uint32_t bytes)
+{
+    const uint64_t *p = (const uint64_t *)buf;
+    uint64_t h = 1469598103934665603ull;
+    uint32_t i, n = bytes / 8;
+    for (i = 0; i < n; i++)
+        h = (h ^ p[i]) * 1099511628211ull;
+    return h;
+}
+
+/* The hashes of what guest memory held when the two were last in step: taken
+ * from the copy, never re-read from guest memory, since the CPU may be
+ * writing it right now (Bink blits the next frame while we write this one
+ * back) and a write that landed after the copy must still look new. */
+static void color_hashes(ColorSurf *c)
+{
+    uint32_t bytes = c->pitch * c->h;
+    const void *src = c->snap ? (const void *)c->snap : (const void *)guest(c->va);
+    c->mem_hash = buf_hash(src, bytes);
+    c->probe = buf_probe(src, bytes);
+}
+
+static int cpuwrite_off(void)
 {
     static int off = -1;
-    uint64_t h;
     if (off < 0)
         off = getenv("RECOMP_GPU_NO_CPUWRITE") != NULL;   /* diagnostic */
-    if (off)
+    return off;
+}
+
+/* The CPU has written the surface since we last synced: take the pixels it
+ * changed, and only those. Uploading the whole surface would also put back
+ * the guest's stale copy of everything the GPU drew since -- the main menu's
+ * UI, drawn over a Bink frame the CPU blitted into the back buffer, vanished
+ * in every frame a new movie frame arrived. Returns 1 if it merged anything. */
+static int color_merge_cpu_writes(ColorSurf *c, const char *when)
+{
+    static int log = -1;
+    uint32_t y, x, y0 = c->h, y1 = 0, x0 = c->pitch / 4, x1 = 0;
+    const uint8_t *g = (const uint8_t *)guest(c->va);
+    D3D11_BOX box;
+
+    if (log < 0)
+        log = getenv("RECOMP_GPU_CPUWRITE_LOG") != NULL;
+    if (!c->snap) {                       /* no copy: the old whole-surface upload */
+        ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)c->tex, 0, NULL,
+                                              g, c->pitch, 0);
+        color_hashes(c);
+        c->cpu_flip = s_flips ? s_flips : 1;
+        return 1;
+    }
+    for (y = 0; y < c->h; y++) {
+        const uint32_t *a = (const uint32_t *)(g + (size_t)y * c->pitch);
+        const uint32_t *b = (const uint32_t *)(c->snap + (size_t)y * c->pitch);
+        uint32_t n = c->pitch / 4;
+        if (!memcmp(a, b, c->pitch))
+            continue;
+        if (y < y0) y0 = y;
+        y1 = y + 1;
+        for (x = 0; x < n && a[x] == b[x]; x++)
+            ;
+        if (x < x0) x0 = x;
+        for (x = n; x > 0 && a[x - 1] == b[x - 1]; x--)
+            ;
+        if (x > x1) x1 = x;
+    }
+    if (y1 <= y0)                         /* same pixels after all */
+        return 0;
+    if (x1 > c->w) x1 = c->w;
+    /* Into the copy first, then upload the copy: what the texture gets and
+     * what we believe guest memory holds are then the same bytes, even if
+     * the CPU writes again meanwhile (that write then shows up next time). */
+    memcpy(c->snap + (size_t)y0 * c->pitch, g + (size_t)y0 * c->pitch,
+           (size_t)(y1 - y0) * c->pitch);
+    if (x0 < x1) {
+        box.left = x0; box.right = x1; box.top = y0; box.bottom = y1;
+        box.front = 0; box.back = 1;
+        ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)c->tex, 0, &box,
+                                              c->snap + (size_t)y0 * c->pitch + x0 * 4,
+                                              c->pitch, 0);
+    }
+    color_hashes(c);
+    c->cpu_flip = s_flips ? s_flips : 1;
+    if (log)
+        fprintf(stderr, "[CPUW] flip %u surface %08X: CPU wrote %u,%u-%u,%u (%s)\n",
+                s_flips, c->va, x0, y0, x1, y1, when);
+    return 1;
+}
+
+/* Once a frame (and at the flip): has the CPU written it since we synced? */
+static void color_refresh_from_guest(ColorSurf *c, const char *when)
+{
+    if (cpuwrite_off())
         return;
-    h = mem_hash(c->va, c->pitch * c->h);
-    if (h == c->mem_hash)
+    if (buf_hash(guest(c->va), c->pitch * c->h) == c->mem_hash)
         return;
-    ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)c->tex, 0, NULL,
-                                          guest(c->va), c->pitch, 0);
-    c->mem_hash = h;
+    color_merge_cpu_writes(c, when);
+}
+
+/* Before each clear or draw into a surface the CPU has been writing lately
+ * (a movie playing behind the menu): a cheap check that the CPU has not
+ * written it since the last one, so its pixels land under the draws that
+ * follow and over the ones before, as on the console. */
+static void color_check_between_draws(ColorSurf *c)
+{
+    if (cpuwrite_off() || !c->cpu_flip || s_flips - c->cpu_flip > 120)
+        return;
+    if (buf_probe(guest(c->va), c->pitch * c->h) == c->probe)
+        return;
+    color_merge_cpu_writes(c, "between draws");
 }
 
 static void color_release(ColorSurf *c)
 {
+    free(c->snap);
     if (c->srv) ID3D11ShaderResourceView_Release(c->srv);
     if (c->rtv) ID3D11RenderTargetView_Release(c->rtv);
     if (c->tex) ID3D11Texture2D_Release(c->tex);
@@ -534,7 +648,9 @@ static ColorSurf *color_surface(const Nv2aSurface *s)
             c->used = ++s_use;
             if (!s_ab && c->checked_flip != s_flips) {   /* once a frame */
                 c->checked_flip = s_flips;
-                color_refresh_from_guest(c);
+                color_refresh_from_guest(c, "frame start");
+            } else if (!s_ab) {
+                color_check_between_draws(c);
             }
             return c;
         }
@@ -562,7 +678,10 @@ static ColorSurf *color_surface(const Nv2aSurface *s)
     td.SampleDesc.Count = 1;
     td.Usage = D3D11_USAGE_DEFAULT;
     td.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-    init.pSysMem = guest(s->color_va);
+    c->snap = (uint8_t *)malloc((size_t)s->pitch * h);
+    if (c->snap)
+        memcpy(c->snap, guest(s->color_va), (size_t)s->pitch * h);
+    init.pSysMem = c->snap ? (const void *)c->snap : (const void *)guest(s->color_va);
     init.SysMemPitch = s->pitch;
     init.SysMemSlicePitch = 0;
     if (FAILED(ID3D11Device_CreateTexture2D(s_dev, &td, &init, &c->tex))
@@ -579,7 +698,7 @@ static ColorSurf *color_surface(const Nv2aSurface *s)
     c->h = h;
     c->bpp = 4;
     c->used = ++s_use;
-    c->mem_hash = mem_hash(c->va, c->pitch * c->h);
+    color_hashes(c);
     c->checked_flip = s_flips;
     return c;
 }
@@ -1470,6 +1589,30 @@ static void be_clear(const Nv2aSurface *s, const Nv2aRenderState *rs,
     ID3D11DeviceContext_PSSetShader(s_ctx, s_ps_clear, NULL, 0);
     ID3D11DeviceContext_Draw(s_ctx, 3, 0);
     target_done();
+
+    /* A surface the CPU has been writing lately (a movie playing into the back
+     * buffer): the clear goes into guest memory too, as it would on the
+     * console. Otherwise guest memory still holds the last movie frame, Bink
+     * blitting that same frame again (the movie runs slower than the flips)
+     * changes no byte, the write goes unseen, and the cleared surface is
+     * shown -- the movie's black flashes. Surfaces only the GPU draws (all
+     * of them in game) skip this. */
+    if ((flags & 0xF0) && c->snap && c->cpu_flip && s_flips - c->cpu_flip <= 120
+        && !cpuwrite_off()) {
+        uint32_t mask = ((flags & 0x10) ? 0x00FF0000u : 0) | ((flags & 0x20) ? 0x0000FF00u : 0)
+                      | ((flags & 0x40) ? 0x000000FFu : 0) | ((flags & 0x80) ? 0xFF000000u : 0);
+        uint32_t fill = argb & mask, y, x;
+        for (y = rs->clear_y0; y < y1; y++) {
+            uint32_t *g = (uint32_t *)guest(c->va + y * c->pitch);
+            uint32_t *sn = (uint32_t *)(c->snap + (size_t)y * c->pitch);
+            for (x = rs->clear_x0; x < x1; x++) {
+                uint32_t v = (sn[x] & ~mask) | fill;
+                sn[x] = v;
+                g[x] = v;
+            }
+        }
+        color_hashes(c);
+    }
 }
 
 /* A vertex-program batch: every output, the stage textures, depth bias and
@@ -2100,7 +2243,7 @@ static void be_present_sync(void)
     if (!c || !w || !h)
         return;
     if (!s_ab)
-        color_refresh_from_guest(c);
+        color_refresh_from_guest(c, "at the flip");
     if (x0 + w > c->w) w = c->w - x0;
     if (y0 + h > c->h) h = c->h - y0;
 
@@ -2122,10 +2265,54 @@ static void be_present_sync(void)
         return;
     }
     if (!s_ab) {
-        for (y = 0; y < h; y++)
-            memcpy(guest(va + (y0 + y) * pitch + x0 * 4),
-                   (const uint8_t *)m.pData + (size_t)y * m.RowPitch, (size_t)w * 4);
-        c->mem_hash = mem_hash(c->va, c->pitch * c->h);
+        /* Three ways: a pixel the CPU changed since the copy was taken keeps
+         * the CPU's value (it is newer than every draw executed so far --
+         * Bink blits the next movie frame while this one is read back, and
+         * writing the GPU's clear over it lost whole movie frames: black
+         * flashes); every other pixel gets the GPU's. The copy records what
+         * was written, so a CPU write landing after this still looks new. */
+        uint32_t cx0 = w, cx1 = 0, cy0 = h, cy1 = 0;
+        for (y = 0; y < h; y++) {
+            uint32_t *g = (uint32_t *)guest(va + (y0 + y) * pitch + x0 * 4);
+            const uint32_t *t = (const uint32_t *)((const uint8_t *)m.pData + (size_t)y * m.RowPitch);
+            uint32_t *sn = (c->snap && !cpuwrite_off()) ? (uint32_t *)(c->snap + (size_t)(y0 + y) * c->pitch + x0 * 4)
+                                   : NULL;
+            if (!sn) {
+                memcpy(g, t, (size_t)w * 4);
+                continue;
+            }
+            for (x = 0; x < w; x++) {
+                uint32_t gv = g[x];
+                if (gv == sn[x]) {
+                    g[x] = t[x];
+                    sn[x] = t[x];
+                } else {                  /* the CPU's, newer */
+                    sn[x] = gv;
+                    if (x < cx0) cx0 = x;
+                    if (x + 1 > cx1) cx1 = x + 1;
+                    if (y < cy0) cy0 = y;
+                    cy1 = y + 1;
+                }
+            }
+        }
+        if (cx0 < cx1 && c->snap) {       /* and into the texture */
+            D3D11_BOX cb;
+            cb.left = x0 + cx0; cb.right = x0 + cx1; cb.top = y0 + cy0; cb.bottom = y0 + cy1;
+            cb.front = 0; cb.back = 1;
+            ID3D11DeviceContext_UpdateSubresource(s_ctx, (ID3D11Resource *)c->tex, 0, &cb,
+                                                  c->snap + (size_t)cb.top * c->pitch + cb.left * 4,
+                                                  c->pitch, 0);
+            c->cpu_flip = s_flips ? s_flips : 1;
+            {
+                static int log = -1;
+                if (log < 0) log = getenv("RECOMP_GPU_CPUWRITE_LOG") != NULL;
+                if (log)
+                    fprintf(stderr, "[CPUW] flip %u surface %08X: CPU wrote %u,%u-%u,%u"
+                            " (during write-back)\n", s_flips, c->va,
+                            cb.left, cb.top, cb.right, cb.bottom);
+            }
+        }
+        color_hashes(c);
     } else {
         /* Software drew the same frame into guest memory: compare RGB. */
         static const char *dump = (const char *)-1;
